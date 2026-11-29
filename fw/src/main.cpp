@@ -10,7 +10,7 @@ WiFiServer server(80);
 bool ledOn = false;
 uint8_t brightness = 80;
 Adafruit_NeoPixel* strip = nullptr;
-int ledPin = 48; // будет определён при старте
+int ledPin = 38; // RGB@IO38 — подтверждено по распиновке платы
 
 // ----- ESP Control Protocol -----
 static String lineBuf;
@@ -67,7 +67,7 @@ void applyLed() {
 }
 
 void detectLedPin() {
-  int candidates[] = {48, 38, 21, 47, 45, 46};
+  int candidates[] = {38, 48};
   int foundPin = 0;
   // пробуем каждый: зажигаем белый, ждём, гасим
   for (int pin : candidates) {
@@ -84,8 +84,8 @@ void detectLedPin() {
     // Если светодиод заметно моргнул, сохраняем пин (визуально, навскидку)
     // Технически мы не можем измерить, поэтому выберем последний, но пользователь заметит мигание
   }
-  // По умолчанию 48
-  ledPin = 48;
+  // По распиновке платы RGB LED на GPIO38
+  ledPin = 38;
   delete strip;
   strip = new Adafruit_NeoPixel(1, (uint8_t)ledPin, NEO_GRB + NEO_KHZ800);
   strip->begin();
