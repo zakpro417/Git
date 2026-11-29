@@ -1,6 +1,5 @@
 #include <Arduino.h>
 #include <WiFi.h>
-#include <Adafruit_NeoPixel.h>
 #include <ArduinoJson.h>
 
 const char* AP_SSID = "ESP32-AP";
@@ -9,18 +8,21 @@ WiFiServer server(80);
 
 bool ledOn = false;
 uint8_t brightness = 80;
-Adafruit_NeoPixel* strip = nullptr;
-int ledPin = 38; // RGB@IO38 — подтверждено по распиновке платы
-
-// ----- ESP Control Protocol -----
 static String lineBuf;
-static bool describePending = false;
+
+// Светодиод через встроенный RMT-драйвер ядра (не конфликтует с WiFi).
+// На этой плате RGB LED на GPIO38, на части ревизий — GPIO48: пишем в оба.
+void applyLed() {
+  uint8_t v = ledOn ? brightness : 0;
+  neopixelWrite(38, v, v, v);
+  neopixelWrite(48, v, v, v);
+}
 
 void sendDescribe() {
   JsonDocument doc;
   doc["type"] = "describe";
   doc["firmware"] = "RGB LED";
-  doc["version"] = "2.0";
+  doc["version"] = "3.0";
   JsonObject mod = doc["modules"].to<JsonArray>().add<JsonObject>();
   mod["id"] = "main";
   mod["name"] = "Светодиод";
@@ -30,7 +32,7 @@ void sendDescribe() {
   JsonObject rd = ctl.add<JsonObject>();
   rd["id"] = "brightness"; rd["type"] = "slider"; rd["label"] = "Яркость"; rd["min"] = 0; rd["max"] = 255; rd["value"] = brightness;
   JsonObject info = ctl.add<JsonObject>();
-  info["id"] = "status"; info["type"] = "readout"; info["label"] = "Пин"; info["value"] = String(ledPin);
+  info["id"] = "status"; info["type"] = "readout"; info["label"] = "Пины"; info["value"] = "38+48 RMT";
   serializeJson(doc, Serial);
   Serial.println();
 }
@@ -40,89 +42,58 @@ void handleLine(const String& line) {
   if (deserializeJson(doc, line)) return;
   const char* cmd = doc["cmd"] | "";
   if (!strcmp(cmd, "describe")) { sendDescribe(); return; }
-  if (!strcmp(cmd, "set") && !strcmp(doc["id"] | "", "led")) {
-    ledOn = doc["value"].as<bool>();
-    if (strip) {
-      if (ledOn) strip->setPixelColor(0, strip->Color(brightness, brightness, brightness));
-      else strip->setPixelColor(0, 0);
-      strip->show();
-    }
-    sendDescribe(); // обновить панель
-  }
-  if (!strcmp(cmd, "set") && !strcmp(doc["id"] | "", "brightness")) {
-    brightness = doc["value"].as<uint8_t>();
-    if (strip && ledOn) {
-      strip->setPixelColor(0, strip->Color(brightness, brightness, brightness));
-      strip->show();
-    }
-    sendDescribe();
+  if (!strcmp(cmd, "set") && !strcmp(doc["module"] | "", "main")) {
+    if (!strcmp(doc["id"] | "", "led")) { ledOn = doc["value"].as<bool>(); applyLed(); }
+    if (!strcmp(doc["id"] | "", "brightness")) { brightness = doc["value"].as<int>(); if (ledOn) applyLed(); }
   }
 }
 
-void applyLed() {
-  if (!strip) return;
-  if (ledOn) strip->setPixelColor(0, strip->Color(brightness, brightness, brightness));
-  else strip->setPixelColor(0, 0);
-  strip->show();
-}
-
-void detectLedPin() {
-  int candidates[] = {38, 48};
-  int foundPin = 0;
-  // пробуем каждый: зажигаем белый, ждём, гасим
-  for (int pin : candidates) {
-    delete strip;
-    strip = new Adafruit_NeoPixel(1, (uint8_t)pin, NEO_GRB + NEO_KHZ800);
-    strip->begin();
-    strip->setBrightness(80);
-    strip->setPixelColor(0, strip->Color(80, 80, 80));
-    strip->show();
-    delay(150);
-    strip->setPixelColor(0, 0);
-    strip->show();
-    delay(150);
-    // Если светодиод заметно моргнул, сохраняем пин (визуально, навскидку)
-    // Технически мы не можем измерить, поэтому выберем последний, но пользователь заметит мигание
+void handleWeb() {
+  WiFiClient c = server.available();
+  if (!c) return;
+  String req = "";
+  uint32_t t0 = millis();
+  while (c.connected() && millis() - t0 < 2000) {
+    if (c.available()) {
+      char ch = c.read();
+      req += ch;
+      if (req.endsWith("\r\n\r\n")) break;
+    }
   }
-  // По распиновке платы RGB LED на GPIO38
-  ledPin = 38;
-  delete strip;
-  strip = new Adafruit_NeoPixel(1, (uint8_t)ledPin, NEO_GRB + NEO_KHZ800);
-  strip->begin();
-  strip->setBrightness(brightness);
-  strip->show();
+  if (req.indexOf("/on") >= 0) { ledOn = true; applyLed(); }
+  if (req.indexOf("/off") >= 0) { ledOn = false; applyLed(); }
+  String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><style>body{font-family:sans-serif;background:#111;color:#eee;text-align:center;padding-top:60px}.btn{display:inline-block;margin:10px;padding:20px 40px;font-size:22px;border-radius:12px;text-decoration:none}.on{background:#2a2}.off{background:#a22}</style></head><body><h1>RGB LED</h1><a class='btn on' href='/on'>Включить</a><a class='btn off' href='/off'>Выключить</a></body></html>";
+  c.print("HTTP/1.1 200 OK\r\nContent-Type:text/html;charset=utf-8\r\nConnection:close\r\n\r\n");
+  c.print(html);
+  c.stop();
 }
 
 void setup() {
   Serial.begin(115200);
   delay(300);
-  detectLedPin();
+  Serial.println("READY ap");
+  // индикатор при старте: 3 коротких синих вспышки — видно сразу после сброса
+  for (int i = 0; i < 3; i++) {
+    neopixelWrite(38, 0, 0, 120);
+    neopixelWrite(48, 0, 0, 120);
+    delay(150);
+    neopixelWrite(38, 0, 0, 0);
+    neopixelWrite(48, 0, 0, 0);
+    delay(150);
+  }
+  WiFi.mode(WIFI_AP);
   WiFi.softAP(AP_SSID, AP_PASS);
   server.begin();
-  Serial.println("READY ap");
-  sendDescribe();
+  Serial.print("AP IP: ");
+  Serial.println(WiFi.softAPIP());
+  applyLed();
 }
 
 void loop() {
-  // --- Serial (ESP Control) ---
   while (Serial.available()) {
     char c = Serial.read();
     if (c == '\n') { handleLine(lineBuf); lineBuf = ""; }
     else if (c != '\r' && lineBuf.length() < 512) lineBuf += c;
   }
-
-  // --- Web server ---
-  WiFiClient c = server.available();
-  if (c) {
-    String req = c.readStringUntil('\n');
-    while (c.available()) c.read();
-    if (req.indexOf("/on") >= 0) { ledOn = true; applyLed(); Serial.println("ON"); sendDescribe(); }
-    if (req.indexOf("/off") >= 0) { ledOn = false; applyLed(); Serial.println("OFF"); sendDescribe(); }
-    String html = R"=====(<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>ESP32 LED</title><style>*{margin:0;padding:0;box-sizing:border-box}body{font-family:sans-serif;background:radial-gradient(#222,#111);color:#eee;min-height:100vh;display:flex;align-items:center;justify-content:center}.card{background:rgba(255,255,255,.1);backdrop-filter:blur(10px);border-radius:20px;padding:30px;text-align:center;width:300px}h1{font-size:24px;margin-bottom:20px}.btn{display:block;padding:15px;margin:10px 0;border-radius:12px;text-decoration:none;font-size:20px;color:#fff}a.btn_on{background:#4caf50}a.btn_off{background:#f44336}.ip{margin-top:20px;font-size:14px;color:#aaa}</style></head><body><div class='card'><h1>ESP32 LED</h1><a class='btn btn_on' href='/on'>Включить</a><a class='btn btn_off' href='/off'>Выключить</a><div class='ip'>IP: )=====";
-    html += WiFi.softAPIP().toString();
-    html += "</div></div></body></html>";
-    c.print("HTTP/1.1 200 OK\r\nContent-Type:text/html;charset=utf-8\r\nConnection:close\r\n\r\n");
-    c.print(html);
-    c.stop();
-  }
+  handleWeb();
 }
