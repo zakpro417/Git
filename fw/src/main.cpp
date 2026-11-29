@@ -6,13 +6,14 @@ const char* password = "12345678";
 
 WiFiServer server(80);
 bool ledState = false;
+IPAddress apIP;
 
 void setup() {
   Serial.begin(115200);
   Serial.println("Starting Access Point...");
 
   WiFi.softAP(ssid, password);
-  IPAddress apIP = WiFi.softAPIP();
+  apIP = WiFi.softAPIP();
   Serial.print("AP IP address: ");
   Serial.println(apIP);
 
